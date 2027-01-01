@@ -1,6 +1,8 @@
 #include "image_plan.h"
 #include <string_view>
-#include "detail/compact.cuh"
+#include "detail/stripe.cuh"
+#include "detail/sym.cuh"
+#include <list>
 
 namespace gist {
 namespace {
@@ -19,131 +21,278 @@ __global__ void border(const uint8_t *raw, uint8_t *p, gx::Config c) {
         p[i] = raw[y * c.w + x];
     }
 }
-Method choose(const Settings &s) {
-    if (s.method != Method::Auto)
-        return s.method;
-    if (s.kw != 31 || s.kh != 31 || s.scales != 4)
-        return Method::Spatial;
+
+Profile profile(bool portable) {
+    if (portable)
+        return Profile::Portable;
     int device;
-    cudaDeviceProp prop{};
+    cudaDeviceProp d{};
     gx::ck(cudaGetDevice(&device));
-    gx::ck(cudaGetDeviceProperties(&prop, device));
-    std::string_view name(prop.name);
-    auto contains = [&](std::string_view tag) { return name.find(tag) != name.npos; };
-    // Conservative use counts from measured batches of 1, 2, 5 and 10 images.
-    const bool small = s.width == 512 && s.height == 512;
-    const bool hd = s.width == 1920 && s.height == 1080;
-    Method selected = Method::Spatial;
-    if (prop.integrated && contains("Orin"))
-        selected = s.frames >= 5 ? Method::Streamed : Method::Hybrid;
-    else if (contains("RTX PRO 6000") && contains("Blackwell")) {
-        if (small && s.frames >= 10)
-            selected = Method::Cached;
-        if (!small && s.frames >= (hd ? 2 : 5))
-            selected = Method::Streamed;
-    } else if (contains("RTX 4090") && s.frames >= (small ? 5 : 10))
-        selected = Method::Streamed;
-    if (selected != Method::Spatial) {
-        // Estimate FFT data in addition to the common buffers. Leave plan headroom.
-        size_t n = size_t(gx::smooth(s.width + 30)) * (hd ? 1152 : gx::smooth(s.height + 30));
-        // Querying free memory can synchronize the device. Use the physical
-        // limit here and handle an actual allocation failure in the constructor.
-        size_t common =
-            size_t(s.width) * s.height * 32 * sizeof(float) + size_t(s.width + 30) * (s.height + 30);
-        size_t planes = selected == Method::Hybrid ? 6 : selected == Method::Streamed ? 11 : 31;
-        if (n > INT_MAX / 32 || prop.totalGlobalMem < common + n * planes * 8 + (64u << 20))
-            return Method::Spatial;
+    gx::ck(cudaGetDeviceProperties(&d, device));
+    const std::string_view name(d.name);
+    if (d.major == 8 && d.minor == 9 && d.multiProcessorCount == 128 && !d.integrated &&
+        name == "NVIDIA GeForce RTX 4090")
+        return Profile::RTX4090;
+    if (d.major == 8 && d.minor == 7 && d.multiProcessorCount == 8 && d.integrated && name == "Orin")
+        return Profile::OrinNano;
+    return Profile::Portable;
+}
+void validate(gx::Config c) {
+    c.validate();
+    if (c.w < 4 || c.h < 4)
+        throw std::invalid_argument("image must be at least 4x4");
+    if (c.padded() > INT_MAX - 256 || c.maps() > SIZE_MAX / sizeof(float))
+        throw std::length_error("image exceeds index range");
+}
+bool special(gx::Config c) {
+    return c.kw == 31 && c.kh == 31 && c.s == 4 && c.pixels() <= INT_MAX / 32 && c.h <= 65535 * 32 - 30 &&
+           (size_t(c.w) + 33) * (c.h + 48) <= INT_MAX;
+}
+// Per-device settings are applied only on an exact device AND shape match.
+// hybridAt and fuseAt are conservative call-count hints, not guaranteed crossovers.
+struct Schedule {
+    int width, height, batch;
+    size_t hybridAt, fuseAt;
+};
+Schedule selectSchedule(gx::Config c, Profile d) {
+    if (special(c) && d != Profile::Portable) {
+        struct Entry {
+            int w, h;
+            Schedule nano, rtx;
+        };
+        static constexpr Entry measured[] = {{512, 512, {560, 560, 24, 2, 1024}, {560, 560, 12, 16, 0}},
+                                             {1024, 1024, {1056, 560, 12, 1, 384}, {1056, 544, 4, 16, 0}},
+                                             {1280, 720, {1320, 392, 12, 1, 384}, {672, 750, 8, 4, 0}},
+                                             {1920, 1080, {1000, 392, 12, 1, 128}, {1960, 392, 4, 2, 0}},
+                                             {2048, 2048, {1056, 720, 24, 1, 112}, {1056, 720, 4, 8, 0}},
+                                             {2560, 1440, {1320, 512, 12, 1, 112}, {1320, 512, 4, 8, 0}}};
+        for (const auto &v : measured)
+            if (c.w == v.w && c.h == v.h)
+                return d == Profile::OrinNano ? v.nano : v.rtx;
     }
-    return selected;
+    // Tile the image to limit frequency workspace. No device-specific callback.
+    const int span = d == Profile::RTX4090 ? 1024 : 512;
+    size_t at = 0;
+    if (c.kw > 64 || c.kh > 64)
+        at = 1;
+    else if (c.pixels() >= 65536) {
+        if (special(c))
+            at = d == Profile::OrinNano ? 4 : 16;
+        else if (c.area() >= 1024)
+            at = d == Profile::RTX4090 && !(c.kw & c.kh & 1) && c.pixels() < 1024 * 1024 ? 2 : 1;
+        else if (c.area() >= 529)
+            at = d == Profile::OrinNano ? 2 : 4;
+    }
+    return {gx::smooth(std::min(c.w, span) + c.kw - 1), gx::smooth(std::min(c.h, span) + c.kh - 1), 4, at, 0};
+}
+struct Spatial {
+    gx::Oblique ob;
+    gx::Memory<uint8_t> scratch;
+    explicit Spatial(gx::Config c) : ob(c) {
+        if (special(c))
+            scratch.alloc(size_t((c.w + 33) / 4 * 4) * (c.h + 48));
+    }
+    void run(const uint8_t *input, float *maps, cudaStream_t stream = nullptr, float2 *response = nullptr) {
+        if (!scratch.p) {
+            ob.oblique(input, maps, response, stream);
+            return;
+        }
+        auto c = ob.c;
+        rowtable::interleave<<<dim3((c.w + 157) / 128, (c.h + 61) / 32), dim3(32, 8), 0, stream>>>(
+            input, scratch.p, c.w + 30, c.h + 30, c.h + 48);
+        gx::ck(cudaGetLastError());
+        std::swap(c.w, c.h);
+        rowtable::stripe<18, 31, 4096><<<dim3(c.w, (c.h + 4095) / 4096, 12), dim3(32, 4), 0, stream>>>(
+            scratch.p, ob.compressed.p, maps, response, c, ob.dc.p);
+        gx::ck(cudaGetLastError());
+    }
+};
+void axial(gx::Axes &axis, Profile profile, const uint8_t *input, float *maps, cudaStream_t stream = nullptr,
+           float2 *response = nullptr) {
+    auto g = axis.c;
+    if (!special(g)) {
+        axis.run(input, maps, response, stream);
+        return;
+    }
+    Config c{g.w, g.h, 31, 4, g.sigma, g.gamma, g.lambda};
+    auto ax = [&](auto fn, int b, int h) {
+        fn<<<dim3((c.width + b - 1) / b, (c.height + h - 1) / h, 4), b, 0, stream>>>(input, axis.axis.p, maps,
+                                                                                     response, c);
+    };
+
+    if (profile == Profile::Portable)
+        ax(tuned::axis31<32, 128, 4>, 32, 128);
+    else if (profile == Profile::OrinNano) {
+        if (c.width == 512 && c.height == 512)
+            ax(tuned::axis31<64, 172, 2>, 64, 172);
+        else if (c.width == 1024 && c.height == 1024)
+            ax(tuned::axis31<128, 342, 2>, 128, 342);
+        else if (c.width == 1280 && c.height == 720)
+            ax(tuned::axis31<128, 240, 2>, 128, 240);
+        else if (c.width == 1920 && c.height == 1080)
+            ax(tuned::axis31<128, 540, 2>, 128, 540);
+        else if (c.height == 1080)
+            ax(tuned::axis31<128, 256, 2>, 128, 256);
+        else
+            ax(tuned::axis31<128, 512, 2>, 128, 512);
+    } else if (c.width == 512 && c.height == 512)
+        ax(tuned::axis31<32, 32, 6>, 32, 32);
+    else if (c.width == 1920 && c.height == 1080)
+        ax(tuned::axis31<32, 180, 5>, 32, 180);
+    else if (c.width == 2560 && c.height == 1440)
+        ax(tuned::axis31<32, 160, 5>, 32, 160);
+    else if ((c.width == 1024 && c.height == 1024) || (c.width == 1280 && c.height == 720))
+        ax(tuned::axis31<32, 128, 6>, 32, 128);
+    else if (c.width == 2048 && c.height == 2048)
+        ax(tuned::axis31<32, 128, 5>, 32, 128);
+    else if (c.width <= 512)
+        ax(tuned::axis31<32, 64, 4>, 32, 64);
+    else if (c.width <= 1280)
+        ax(tuned::axis31<32, 128, 4>, 32, 128);
+    else if (c.width <= 1920)
+        ax(tuned::axis31<32, 64, 2>, 32, 64);
+    else
+        ax(tuned::axis31<32, 128, 2>, 32, 128);
+
+    gx::ck(cudaGetLastError());
 }
 } // namespace
+void check(cudaError_t err) { gx::ck(err); }
+
+// Compatibility interface for callers that provide their own padded device buffers.
+struct Plan::Impl {
+    Spatial spatial;
+    gx::Axes axes;
+    Profile device;
+    explicit Impl(gx::Config c) : spatial(c), axes(c), device(profile(false)) {}
+};
+Plan::Plan(Config s) {
+    gx::Config c{s.width, s.height, s.k, s.k, s.scales, s.sigma, s.gamma, s.wavelength};
+    validate(c);
+    impl = std::make_unique<Impl>(c);
+}
+Plan::~Plan() = default;
+void Plan::oblique(const uint8_t *p, float *m, cudaStream_t stream) const {
+    if (!p || !m || static_cast<const void *>(p) == m)
+        throw std::invalid_argument("invalid buffers");
+    impl->spatial.run(p, m, stream);
+}
+void Plan::orthogonal(const uint8_t *p, float *m, cudaStream_t stream) const {
+    if (!p || !m || static_cast<const void *>(p) == m)
+        throw std::invalid_argument("invalid buffers");
+    axial(impl->axes, impl->device, p, m, stream);
+}
+void Plan::pool(const float *m, float *v, cudaStream_t stream) const { gx::pool(m, v, impl->axes.c, stream); }
 
 struct ImagePlan::Impl {
     gx::Config c;
-    Method method;
+    Profile device;
     gx::Memory<uint8_t> padded;
     gx::Memory<float> maps;
-    std::unique_ptr<gx::Plan> spatial;
-    std::unique_ptr<gx::small::Compact> compact;
-    std::unique_ptr<gx::Frequency> freq;
-
-    explicit Impl(Settings s) : c{s.width, s.height, s.kw, s.kh, s.scales, s.sigma, s.gamma, s.wavelength} {
-        c.validate();
-        if (c.h < 4 || c.w < 4 || !s.frames)
-            throw std::invalid_argument("require images >= 4x4 and positive frame count");
-        if (c.padded() > INT_MAX - 256)
-            throw std::length_error("padded image exceeds 32-bit indexing");
+    std::unique_ptr<gx::Axes> axes;
+    std::unique_ptr<Spatial> spatial;
+    std::unique_ptr<gx::sym::Bank> bank;
+    explicit Impl(Settings s)
+        : c{s.width, s.height, s.kw, s.kh, s.scales, s.sigma, s.gamma, s.wavelength},
+          device(profile(s.portable)) {
+        validate(c);
+        if (!s.frames || s.method < Method::Auto || s.method > Method::Hybrid || s.inverse < Inverse::Auto ||
+            s.inverse > Inverse::Fused || (s.method == Method::Spatial && s.inverse == Inverse::Fused))
+            throw std::invalid_argument("invalid settings");
         padded.alloc(c.padded());
         maps.alloc(c.maps());
-        method = choose(s);
-        try {
-            initialize();
-        } catch (const gx::AllocationError &) {
-            if (s.method != Method::Auto || method == Method::Spatial)
-                throw;
-            // Only the additional frequency workspace failed. Keep maps and padding.
-            cudaGetLastError();
-            method = Method::Spatial;
-            initialize();
+        axes = std::make_unique<gx::Axes>(c);
+        const auto grid = selectSchedule(c, device);
+        const bool useHybrid = s.method == Method::Hybrid || s.inverse == Inverse::Fused ||
+                               (s.method == Method::Auto && grid.hybridAt && s.frames >= grid.hybridAt);
+        if (useHybrid) {
+            try {
+                auto policy = s.inverse;
+                if (policy == Inverse::Auto && (!grid.fuseAt || s.frames < grid.fuseAt))
+                    policy = Inverse::Standard;
+                bank = std::make_unique<gx::sym::Bank>(c, grid.width, grid.height, device, s.reuseSpectra,
+                                                       policy, grid.batch);
+            } catch (const gx::AllocationError &) {
+                if (s.method != Method::Auto || s.inverse == Inverse::Fused)
+                    throw;
+                cudaGetLastError();
+            } catch (const std::length_error &) {
+                if (s.method != Method::Auto || s.inverse == Inverse::Fused)
+                    throw;
+            }
         }
-    }
-    void initialize() {
-        if (method == Method::Spatial) {
-            spatial = std::make_unique<gx::Plan>(c);
-            return;
-        }
-        int w = gx::smooth(c.w + c.kw - 1);
-        int h = gx::smooth(c.h + c.kh - 1);
-        if (c.w == 1920 && c.h == 1080 && c.kw == 31 && c.kh == 31)
-            h = 1152;
-        bool odd = (c.kw & c.kh & 1);
-        switch (method) {
-        case Method::Hybrid:
-        case Method::Grouped:
-        case Method::Streamed:
-        case Method::Plain:
-        case Method::Plain8:
-            compact = std::make_unique<gx::small::Compact>(
-                c, w, h,
-                (method == Method::Plain || method == Method::Plain8) ? gx::small::Plain
-                : method == Method::Streamed                          ? gx::small::Retained
-                                                                      : gx::small::Mixed,
-                method == Method::Grouped  ? 3
-                : method == Method::Plain8 ? 8
-                                           : 1);
-            break;
-        case Method::Cached:
-            freq = std::make_unique<gx::Frequency>(c, odd ? gx::Real : gx::Mirror, w, h);
-            break;
-        case Method::Packed:
-            freq = std::make_unique<gx::Frequency>(c, odd ? gx::PackedReal : gx::Packed, w, h);
-            break;
-        case Method::Full:
-            freq = std::make_unique<gx::Frequency>(c, gx::Full, w, h);
-            break;
-        default:
-            throw std::invalid_argument("invalid method");
-        }
+        if (!bank)
+            spatial = std::make_unique<Spatial>(c);
     }
     void run(const uint8_t *input, float *desc) {
-        if (!input || !desc || static_cast<const void *>(input) == desc)
-            throw std::invalid_argument("invalid buffers");
         border<<<(c.padded() + 255) / 256, 256>>>(input, padded.p, c);
         gx::ck(cudaGetLastError());
-        if (spatial) {
-            spatial->run(padded.p, maps.p, desc);
-            return;
-        }
-        if (compact)
-            compact->run(padded.p, maps.p);
+        if (bank)
+            bank->filter(padded.p, maps.p);
         else
-            freq->filter(padded.p, maps.p);
+            spatial->run(padded.p, maps.p);
+        axial(*axes, device, padded.p, maps.p);
         gx::pool(maps.p, desc, c);
     }
 };
 ImagePlan::ImagePlan(Settings s) : impl(std::make_unique<Impl>(s)) {}
 ImagePlan::~ImagePlan() = default;
-Method ImagePlan::method() const { return impl->method; }
-void ImagePlan::run(const uint8_t *image, float *descriptor) { impl->run(image, descriptor); }
+Method ImagePlan::method() const { return impl->bank ? Method::Hybrid : Method::Spatial; }
+PlanInfo ImagePlan::info() const {
+    auto *b = impl->bank.get();
+    return {method(),         impl->device,  b ? b->W : 0,  b ? b->H : 0,
+            b ? b->batch : 0, b && b->fused, b && b->retain};
+}
 const float *ImagePlan::maps() const { return impl->maps.p; }
+void ImagePlan::run(const uint8_t *input, float *out) { runBatch(input, out, 1); }
+void ImagePlan::runBatch(const uint8_t *in, float *out, std::size_t count) {
+    const auto step = impl->c.pixels(), length = size_t(128) * impl->c.s;
+    if (!in || !out || static_cast<const void *>(in) == out || !count || count > SIZE_MAX / step ||
+        count > SIZE_MAX / length / sizeof(float))
+        throw std::invalid_argument("invalid input or batch");
+    for (size_t i = 0; i < count; ++i)
+        impl->run(in + i * step, out + i * length);
+}
+
+struct ImageSeries::Impl {
+    struct Entry {
+        int w, h;
+        std::unique_ptr<ImagePlan> plan;
+    };
+    Settings config;
+    size_t limit;
+    std::list<Entry> cache;
+    Impl(Settings s, size_t n) : config(s), limit(n) {
+        if (!n)
+            throw std::invalid_argument("zero cache capacity");
+    }
+};
+ImageSeries::ImageSeries(Settings s, size_t n) : impl(std::make_unique<Impl>(s, n)) {}
+ImageSeries::~ImageSeries() = default;
+std::size_t ImageSeries::size() const { return impl->cache.size(); }
+ImagePlan &ImageSeries::get(int w, int h) {
+    auto &cache = impl->cache;
+    for (auto i = cache.begin(); i != cache.end(); ++i)
+        if (i->w == w && i->h == h) {
+            cache.splice(cache.begin(), cache, i);
+            return *cache.front().plan;
+        }
+    auto s = impl->config;
+    s.width = w;
+    s.height = h;
+    if (cache.size() == impl->limit)
+        cache.pop_back();
+    for (;;) {
+        try {
+            auto v = std::make_unique<ImagePlan>(s);
+            cache.push_front({w, h, std::move(v)});
+            return *cache.front().plan;
+        } catch (const gx::AllocationError &) {
+            if (cache.empty())
+                throw;
+            cudaGetLastError();
+            cache.pop_back();
+        }
+    }
+}
 } // namespace gist

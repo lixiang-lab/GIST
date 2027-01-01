@@ -1,6 +1,7 @@
 #pragma once
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <memory>
 namespace gist {
 struct Config {
     int width, height, k = 31, scales = 4;
@@ -8,9 +9,8 @@ struct Config {
 };
 void check(cudaError_t);
 class Plan {
-    Config c;
-    float2 *weights;
-    float4 *axes;
+    struct Impl;
+    std::unique_ptr<Impl> impl;
 
   public:
     explicit Plan(Config);

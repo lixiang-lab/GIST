@@ -48,7 +48,10 @@ template <class T> struct Memory {
         alloc(a.size());
         ck(cudaMemcpy(p, a.data(), a.size() * sizeof(T), cudaMemcpyHostToDevice));
     }
-    ~Memory() { cudaFree(p); }
+    ~Memory() {
+        if (p)
+            cudaFree(p);
+    }
     Memory(const Memory &) = delete;
     Memory &operator=(const Memory &) = delete;
 };
@@ -68,8 +71,8 @@ __device__ inline void emit(float *m, float2 *sign, size_t i, float2 a) {
 // Any rectangle. Share coefficients and reverse the input row order for the second output.
 // FP64 sums bound error on long rows. Every path removes an anchor value and restores
 // anchor * sum(G). The imaginary DC term is exactly zero by central conjugacy.
-static __global__ void referencePair(const uint8_t *in, const float2 *f, float *m, float2 *sign, Config c,
-                                     const float *dc) {
+static __global__ void widePair(const uint8_t *in, const float2 *f, float *m, float2 *sign, Config c,
+                                const float *dc) {
     float anchor = c.w > 1 ? .5f * (in[0] + in[1]) : in[0];
     size_t t = size_t(blockIdx.x) * 256 + threadIdx.x;
     if (t >= size_t(c.w) * c.h)
@@ -92,36 +95,44 @@ static __global__ void referencePair(const uint8_t *in, const float2 *f, float *
     emit(m, sign, size_t(base + dir) * c.w * c.h + t, {float(ar + anchor * dc[pair]), float(ai)});
     emit(m, sign, size_t(base + 8 - dir) * c.w * c.h + t, {float(br + anchor * dc[pair]), float(bi)});
 }
-template <int K = 0, bool cache = true>
+__device__ inline float3 horizontal(const uint8_t *p, const float4 *fx, int w, float anchor) {
+    float3 a{};
+    for (int i = 0; i < w / 2; i++) {
+        float u = p[i] - anchor, v = p[w - 1 - i] - anchor;
+        auto z = fx[i];
+        a.x += (u + v) * z.x;
+        a.y += (u - v) * z.y;
+        a.z += (u + v) * z.z;
+    }
+    if (w & 1) {
+        a.x += p[w / 2] - anchor;
+        a.z += p[w / 2] - anchor;
+    }
+    return a;
+}
+// Tall kernels do not fit the shared ring. Compute each horizontal response
+// once into one scale of scratch and reuse it across all vertical positions.
+static __global__ void rows(const uint8_t *in, const float4 *fx, float3 *tmp, Config c) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < c.w * (c.h + c.kh - 1))
+        tmp[i] =
+            horizontal(in + size_t(i / c.w) * (c.w + c.kw - 1) + i % c.w, fx, c.kw, .5f * (in[0] + in[1]));
+}
+template <bool cache>
 __global__ void axes(const uint8_t *in, const float4 *coeff, float *m, float2 *sign, Config c,
-                     const float *dc) {
-    float anchor = c.w > 1 ? .5f * (in[0] + in[1]) : in[0];
-    int w = K ? K : c.kw, h = K ? K : c.kh, x = blockIdx.x * 32 + threadIdx.x, y0 = blockIdx.y * 64;
+                     const float *dc, const float3 *tmp, int scale) {
+    float anchor = .5f * (in[0] + in[1]);
+    int w = c.kw, h = c.kh, x = blockIdx.x * 32 + threadIdx.x, y0 = blockIdx.y * 64;
     if (x >= c.w)
         return;
     extern __shared__ float3 ring[];
     auto at = [&](int i) -> float3 & { return ring[(i < h ? i : i - h) * 32 + threadIdx.x]; };
-    auto fx = coeff + size_t(blockIdx.z) * (w / 2 + h / 2), fy = fx + w / 2;
-    auto row = [&](int y) {
-        const uint8_t *p = in + size_t(y) * (size_t(c.w) + w - 1) + x;
-        float3 a{};
-        for (int i = 0; i < w / 2; i++) {
-            float u = p[i] - anchor, v = p[w - 1 - i] - anchor;
-            auto z = fx[i];
-            a.x += (u + v) * z.x;
-            a.y += (u - v) * z.y;
-            a.z += (u + v) * z.z;
-        }
-        if (w & 1) {
-            a.x += p[w / 2] - anchor;
-            a.z += p[w / 2] - anchor;
-        }
-        return a;
-    };
+    scale += blockIdx.z;
+    auto fx = coeff + size_t(scale) * (w / 2 + h / 2), fy = fx + w / 2;
     int head = 0, n = min(c.h - y0, 64);
     for (int r = cache ? 1 - h : 0; r < n; r++) {
         if constexpr (cache) {
-            at(head) = row(y0 + r + (h - 1));
+            at(head) = horizontal(in + size_t(y0 + r + h - 1) * (c.w + w - 1) + x, fx, w, anchor);
             if (++head == h)
                 head = 0;
             if (r < 0)
@@ -131,7 +142,7 @@ __global__ void axes(const uint8_t *in, const float4 *coeff, float *m, float2 *s
             if constexpr (cache)
                 return at(head + j);
             else
-                return row(y0 + r + j);
+                return tmp[(y0 + r + j) * c.w + x];
         };
         float2 a{}, b{};
         for (int j = 0; j < h / 2; j++) {
@@ -148,9 +159,9 @@ __global__ void axes(const uint8_t *in, const float4 *coeff, float *m, float2 *s
             a.y += u.y;
             b.x += u.z;
         }
-        a.x += anchor * dc[2 * blockIdx.z];
-        b.x += anchor * dc[2 * blockIdx.z + 1];
-        size_t idx = (size_t(blockIdx.z) * 8 * c.h + y0 + r) * c.w + x;
+        a.x += anchor * dc[2 * scale];
+        b.x += anchor * dc[2 * scale + 1];
+        size_t idx = (size_t(scale) * 8 * c.h + y0 + r) * c.w + x;
         emit(m, sign, idx, a);
         emit(m, sign, idx + size_t(4) * c.w * c.h, b);
     }
@@ -186,9 +197,12 @@ inline void pool(const float *m, float *v, Config c, cudaStream_t stream = nullp
 struct Axes {
     Config c;
     Memory<float4> axis;
+    Memory<float3> scratch;
     Memory<float> dc;
     explicit Axes(Config c) : c(c) {
         c.validate();
+        if (c.kh > 128)
+            scratch.alloc(size_t(c.w) * (c.h + c.kh - 1));
         std::vector<float4> f;
         for (int s = 0; s < c.s; s++)
             for (int n : {c.kw, c.kh})
@@ -219,11 +233,17 @@ struct Axes {
     }
     void run(const uint8_t *p, float *m, float2 *sign = nullptr, cudaStream_t stream = nullptr) const {
         dim3 grid((c.w + 31) / 32, (c.h + 63) / 64, c.s);
-        if (c.kh <= 128) {
-            auto k = c.kw == 31 && c.kh == 31 ? axes<31> : axes<>;
-            k<<<grid, 32, c.kh * 32 * sizeof(float3), stream>>>(p, axis.p, m, sign, c, dc.p);
-        } else
-            axes<0, false><<<grid, 32, 0, stream>>>(p, axis.p, m, sign, c, dc.p);
+        if (!scratch.p) {
+            axes<true>
+                <<<grid, 32, c.kh * 32 * sizeof(float3), stream>>>(p, axis.p, m, sign, c, dc.p, nullptr, 0);
+        } else {
+            grid.z = 1;
+            for (int i = 0; i < c.s; ++i) {
+                auto *fx = axis.p + size_t(i) * (c.kw / 2 + c.kh / 2);
+                rows<<<(c.w * (c.h + c.kh - 1) + 255) / 256, 256, 0, stream>>>(p, fx, scratch.p, c);
+                axes<false><<<grid, 32, 0, stream>>>(p, axis.p, m, sign, c, dc.p, scratch.p, i);
+            }
+        }
         ck(cudaGetLastError());
     }
 };
@@ -301,13 +321,13 @@ __global__ void folded(const uint8_t *in, const float4 *coef, float *m, float2 *
         }
     }
 }
-struct Plan {
+struct Oblique {
     Config c;
-    Axes ax;
     Memory<float2> direct;
     Memory<float4> compressed;
     Memory<float> dc;
-    explicit Plan(Config cfg) : c(cfg), ax(cfg) {
+    explicit Oblique(Config cfg) : c(cfg) {
+        c.validate();
         std::vector<double> sums(3 * c.s);
         if (c.kw > 64 || c.kh > 64) {
             std::vector<float2> v(c.area() * 3 * c.s);
@@ -351,7 +371,7 @@ struct Plan {
             auto blocks = (c.pixels() + 255) / 256;
             if (blocks > INT_MAX)
                 throw std::length_error("image exceeds CUDA grid");
-            referencePair<<<dim3(blocks, 1, c.s * 3), 256, 0, stream>>>(p, direct.p, m, sign, c, dc.p);
+            widePair<<<dim3(blocks, 1, c.s * 3), 256, 0, stream>>>(p, direct.p, m, sign, c, dc.p);
         } else if (k == 7)
             launch<7, 4, 4>(p, m, sign, stream);
         else if (k == 15)
@@ -371,12 +391,6 @@ struct Plan {
         else
             launch<0, 32, 4>(p, m, sign, stream);
         ck(cudaGetLastError());
-    }
-    void run(const uint8_t *p, float *m, float *v, float2 *sign = nullptr,
-             cudaStream_t stream = nullptr) const {
-        oblique(p, m, sign, stream);
-        ax.run(p, m, sign, stream);
-        pool(m, v, c, stream);
     }
 };
 } // namespace gx

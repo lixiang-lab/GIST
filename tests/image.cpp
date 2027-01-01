@@ -91,18 +91,24 @@ static void run(Settings c) {
 }
 int main() {
     puts("w,h,kw,kh,scales,method,pattern,map_max_abs,pool_max_abs,map_rel_l2");
-    for (auto m : {Method::Spatial, Method::Hybrid, Method::Grouped, Method::Streamed, Method::Cached,
-                   Method::Packed, Method::Full, Method::Plain, Method::Plain8, Method::Auto})
+    for (auto m : {Method::Spatial, Method::Hybrid, Method::Auto}) {
         run({19, 13, 31, 31, 4, m, 10});
-    for (auto m : {Method::Spatial, Method::Cached, Method::Packed, Method::Full}) {
         run({8, 9, 16, 12, 2, m});
         run({5, 7, 65, 8, 1, m});
         run({13, 11, 7, 10, 2, m, 1, 3.4f, .9f, 6.2f});
         run({11, 8, 1, 1, 1, m});
+        run({4, 6, 5, 129, 1, m});
+        run({5, 519, 7, 5, 1, m});
+        run({9, 5, 64, 65, 2, m});
+        run({6, 8, 2, 1, 1, m});
+        run({24, 17, 15, 11, 4, m});
+        run({16, 8, 33, 33, 4, m});
+        run({4, 6, 3, 129, 4, m});
+        run({5, 7, 129, 1, 4, m});
+        run({4, 5, 1, 1, 4, m});
+        run({7, 9, 1, 4, 3, m});
     }
-    run({4, 6, 5, 129, 1});
-    run({5, 519, 7, 5, 1});
-    for (auto c : {Settings{3, 5}, Settings{7, 9, 0}, Settings{4, 8, 5, 5, 1, Method::Hybrid},
+    for (auto c : {Settings{3, 5}, Settings{7, 9, 0}, Settings{4, 8, 5, 5, 1, Method::Hybrid, 0},
                    Settings{4, 5, 4, 4, 13}}) {
         try {
             ImagePlan p(c);
